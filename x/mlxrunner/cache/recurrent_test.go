@@ -3,6 +3,7 @@ package cache
 import (
 	"testing"
 
+	"github.com/ollama/ollama/x/mlxrunner/batch"
 	"github.com/ollama/ollama/x/mlxrunner/mlx"
 )
 
@@ -12,13 +13,16 @@ import (
 func TestRecurrentCacheRestoreExactOffset(t *testing.T) {
 	skipIfNoMLX(t)
 	c := NewRecurrentCache(3, 12, 4, 8, 8)
-	_ = c.ConvState(1, mlx.DTypeFloat16)
-	_ = c.DeltaState(1, mlx.DTypeFloat16)
-	c.Advance(10)
+	b1 := &batch.Batch{InputIDs: mlx.Zeros(mlx.DTypeInt32, 1, 1)}
+	c.Get(b1, mlx.DTypeFloat16) // lazy-init
+
+	b10 := &batch.Batch{InputIDs: mlx.Zeros(mlx.DTypeInt32, 1, 10)}
+	c.Put(b10, nil, nil) // advance to 10
 
 	snap := c.Snapshot(0) // snap.offset == 10
 
-	c.Advance(5) // cache now at 15
+	b5 := &batch.Batch{InputIDs: mlx.Zeros(mlx.DTypeInt32, 1, 5)}
+	c.Put(b5, nil, nil) // cache now at 15
 
 	// target < snap.offset: fails (can't rewind past snapshot)
 	if c.Restore(snap, 5) {

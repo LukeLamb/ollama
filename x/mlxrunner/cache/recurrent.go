@@ -1,6 +1,10 @@
 package cache
 
-import "github.com/ollama/ollama/x/mlxrunner/mlx"
+import (
+	"github.com/ollama/ollama/x/mlxrunner/batch"
+	"github.com/ollama/ollama/x/mlxrunner/mlx"
+	"github.com/ollama/ollama/x/models/nn"
+)
 
 // RecurrentCache stores state for linear-recurrent layers.
 //
@@ -65,30 +69,32 @@ func (c *RecurrentCache) ensure(batch int, dtype mlx.DType) {
 	}
 }
 
-func (c *RecurrentCache) ConvState(batch int, dtype mlx.DType) *mlx.Array {
-	c.ensure(batch, dtype)
-	return c.convState
+// Get returns the current conv/delta state for the SSM layer's read
+// phase. On the first call it lazy-initializes zero-filled state
+// tensors using b.InputIDs for the batch size and dtype as the
+// initial dtype; once the cache owns state, its dtype wins.
+func (c *RecurrentCache) Get(b *batch.Batch, dtype mlx.DType) *nn.RecurrentHistory {
+	if c.convState != nil && c.convState.Valid() {
+		dtype = c.convState.DType()
+	} else if c.deltaState != nil && c.deltaState.Valid() {
+		dtype = c.deltaState.DType()
+	}
+	c.ensure(b.InputIDs.Dim(0), dtype)
+	return nn.NewRecurrentHistory(c.convState, c.deltaState)
 }
 
-func (c *RecurrentCache) SetConvState(v *mlx.Array) {
-	c.convState = c.setState(c.convState, v, true)
-}
-
-func (c *RecurrentCache) DeltaState(batch int, dtype mlx.DType) *mlx.Array {
-	c.ensure(batch, dtype)
-	return c.deltaState
-}
-
-func (c *RecurrentCache) SetDeltaState(v *mlx.Array) {
-	c.deltaState = c.setState(c.deltaState, v, false)
-}
-
-func (c *RecurrentCache) Advance(n int) {
-	c.offset += n
-}
-
-func (c *RecurrentCache) Update(keys, values *mlx.Array) (*mlx.Array, *mlx.Array) {
-	return keys, values
+// Put stores the post-computation conv/delta states for the SSM
+// layer's write phase and advances the cache offset by the current
+// forward's token count (b.InputIDs.Dim(1)). Nil tensors are ignored
+// — the prior state is retained.
+//
+// Taking b positions this method for pool-based multi-seq caches
+// where the scatter needs per-row cache indices from the batch; in
+// single-seq mode b is only used for the offset advance.
+func (c *RecurrentCache) Put(b *batch.Batch, newConv, newDelta *mlx.Array) {
+	c.convState = c.setState(c.convState, newConv, true)
+	c.deltaState = c.setState(c.deltaState, newDelta, false)
+	c.offset += b.InputIDs.Dim(1)
 }
 
 func (c *RecurrentCache) State() []*mlx.Array {

@@ -1077,31 +1077,6 @@ func softplus(x *mlx.Array) *mlx.Array {
 	return mlx.Logaddexp(x, mlx.Zeros(x.DType(), x.Dims()...))
 }
 
-func depthwiseCausalConv1d(x, w *mlx.Array, outLen int32) *mlx.Array {
-	if x == nil || w == nil {
-		return nil
-	}
-	if w.NumDims() != 2 {
-		return nil
-	}
-	B := int32(x.Dim(0))
-	C := int32(w.Dim(0))
-	K := int32(w.Dim(1))
-	var out *mlx.Array
-	for i := int32(0); i < K; i++ {
-		seg := mlx.SliceStartStop(x, []int32{0, i, 0}, []int32{B, i + outLen, C})
-		wi := mlx.SliceStartStop(w, []int32{0, i}, []int32{C, i + 1})
-		wi = mlx.Reshape(wi, 1, 1, C)
-		term := mlx.Mul(seg, wi)
-		if out == nil {
-			out = term
-		} else {
-			out = mlx.Add(out, term)
-		}
-	}
-	return out
-}
-
 func splitQKVZBA(mixedQKVZ, mixedBA *mlx.Array, cfg *Config, B, L int32) (q, k, v, z, b, a *mlx.Array) {
 	nk := cfg.LinearNumKeyHeads
 	nv := cfg.LinearNumValueHeads
@@ -1127,7 +1102,7 @@ func splitQKVZBA(mixedQKVZ, mixedBA *mlx.Array, cfg *Config, B, L int32) (q, k, 
 	return q, k, v, z, b, a
 }
 
-func (a *FullAttention) Forward(x *mlx.Array, c cache.Cache, positions *mlx.Array, B, L int32, cfg *Config) *mlx.Array {
+func (a *FullAttention) Forward(x *mlx.Array, b *batch.Batch, c cache.Cache, positions *mlx.Array, B, L int32, cfg *Config) *mlx.Array {
 	qg := a.QProj.Forward(x)
 	qg = mlx.Reshape(qg, B, L, cfg.NumAttentionHeads, cfg.HeadDim*2)
 	q := mlx.SliceStartStop(qg, []int32{0, 0, 0, 0}, []int32{B, L, cfg.NumAttentionHeads, cfg.HeadDim})
@@ -1149,11 +1124,19 @@ func (a *FullAttention) Forward(x *mlx.Array, c cache.Cache, positions *mlx.Arra
 	q = mlx.RoPEWithBase(q, int(cfg.RopeDim), false, cfg.RopeTheta, 1.0, positions)
 	k = mlx.RoPEWithBase(k, int(cfg.RopeDim), false, cfg.RopeTheta, 1.0, positions)
 
+	var out *mlx.Array
 	if c != nil {
-		k, v = c.Update(k, v)
+		history := c.(cache.Attention).Update(b, k, v)
+		out = nn.ScaledDotProductAttention(b, q, cfg.Scale,
+			nn.WithKVHistory(history),
+			nn.WithMask(nn.CausalMask()),
+		)
+	} else {
+		out = nn.ScaledDotProductAttention(b, q, cfg.Scale,
+			nn.WithKV(k, v, b.SeqQueryLens),
+			nn.WithMask(nn.CausalMask()),
+		)
 	}
-
-	out := mlx.ScaledDotProductAttentionCausal(q, k, v, cfg.Scale, L > 1)
 	out = mlx.Reshape(mlx.Transpose(out, 0, 2, 1, 3), B, L, cfg.NumAttentionHeads*cfg.HeadDim)
 	gateSigmoid := mlx.Sigmoid(gate)
 	out = mlx.Mul(out, gateSigmoid)
@@ -1161,7 +1144,7 @@ func (a *FullAttention) Forward(x *mlx.Array, c cache.Cache, positions *mlx.Arra
 	return out
 }
 
-func (g *GatedDeltaNet) Forward(x *mlx.Array, c cache.Cache, B, L int32, cfg *Config) *mlx.Array {
+func (g *GatedDeltaNet) Forward(x *mlx.Array, bat *batch.Batch, c cache.Cache, B, L int32, cfg *Config) *mlx.Array {
 	var qkv, z, b, a *mlx.Array
 	useSplitProj := g.InProjQKV != nil && g.InProjZ != nil && g.InProjB != nil && g.InProjA != nil
 	if useSplitProj {
@@ -1182,32 +1165,17 @@ func (g *GatedDeltaNet) Forward(x *mlx.Array, c cache.Cache, B, L int32, cfg *Co
 		}, -1)
 	}
 	convTail := cfg.LinearConvKernelDim - 1
-	var convState *mlx.Array
 	var rc *cache.RecurrentCache
+	var history *nn.RecurrentHistory
 	if c != nil {
 		if typed, ok := c.(*cache.RecurrentCache); ok {
 			rc = typed
-			convState = rc.ConvState(int(B), x.DType())
+			history = rc.Get(bat, x.DType())
 		}
 	}
-	if convState == nil {
-		convState = mlx.Zeros(x.DType(), int(B), int(convTail), int(2*cfg.LinearNumKeyHeads*cfg.LinearKeyHeadDim+cfg.LinearNumValueHeads*cfg.LinearValueHeadDim))
-	}
 
-	convInput := mlx.Concatenate([]*mlx.Array{convState, qkv}, 1)
-	var convOut *mlx.Array
-	if g.Conv1D != nil {
-		convOut = g.Conv1D.Forward(convInput)
-	} else {
-		convOut = depthwiseCausalConv1d(convInput, g.ConvWeight, L)
-	}
+	convOut, nextConv := nn.CausalConv1D(qkv, g.Conv1D, g.ConvWeight, int(convTail), history)
 	convOut = mlx.SiLU(convOut)
-	if rc != nil {
-		total := int32(convInput.Dim(1))
-		start := total - convTail
-		nextConv := mlx.SliceStartStop(convInput, []int32{0, start, 0}, []int32{B, total, int32(convInput.Dim(2))})
-		rc.SetConvState(nextConv)
-	}
 
 	keyDim := cfg.LinearNumKeyHeads * cfg.LinearKeyHeadDim
 	valueDim := cfg.LinearNumValueHeads * cfg.LinearValueHeadDim
@@ -1228,23 +1196,14 @@ func (g *GatedDeltaNet) Forward(x *mlx.Array, c cache.Cache, B, L int32, cfg *Co
 
 	beta := mlx.Sigmoid(b)
 
-	var state *mlx.Array
-	if rc != nil {
-		state = rc.DeltaState(int(B), x.DType())
-	}
-	if state == nil {
-		state = mlx.Zeros(x.DType(), int(B), int(cfg.LinearNumValueHeads), int(cfg.LinearValueHeadDim), int(cfg.LinearKeyHeadDim))
-	}
-
-	out, state := mlx.GatedDelta(q, k, v, gDecay, beta, state)
+	out, state := nn.GatedDelta(q, k, v, gDecay, beta, history)
 	outDType := out.DType()
 	out = mlx.RMSNormFn(out, g.NormWeight, cfg.RMSNormEps)
 	out = mlx.Mul(out.AsType(mlx.DTypeFloat32), mlx.SiLU(z.AsType(mlx.DTypeFloat32))).AsType(outDType)
 	out = mlx.Reshape(out, B, L, valueDim)
 	out = g.OutProj.Forward(out)
 	if rc != nil {
-		rc.SetDeltaState(state)
-		rc.Advance(int(L))
+		rc.Put(bat, nextConv, state)
 	}
 	return out
 }
@@ -1329,13 +1288,13 @@ func (m *SparseMoE) Forward(x *mlx.Array, cfg *Config) *mlx.Array {
 	return mlx.Reshape(y, B, L, cfg.HiddenSize)
 }
 
-func (l *Layer) Forward(x *mlx.Array, c cache.Cache, positions *mlx.Array, B, L int32, cfg *Config) *mlx.Array {
+func (l *Layer) Forward(x *mlx.Array, b *batch.Batch, c cache.Cache, positions *mlx.Array, B, L int32, cfg *Config) *mlx.Array {
 	var r *mlx.Array
 	normed := l.InputNorm.Forward(x, cfg.RMSNormEps)
 	if l.IsLinear {
-		r = l.Linear.Forward(normed, c, B, L, cfg)
+		r = l.Linear.Forward(normed, b, c, B, L, cfg)
 	} else {
-		r = l.FullAttn.Forward(normed, c, positions, B, L, cfg)
+		r = l.FullAttn.Forward(normed, b, c, positions, B, L, cfg)
 	}
 	h := mlx.Add(x, r)
 	r = l.MLP.Forward(l.PostAttentionNorm.Forward(h, cfg.RMSNormEps), cfg)
@@ -1353,7 +1312,7 @@ func (m *Model) Forward(b *batch.Batch, caches []cache.Cache) *mlx.Array {
 		if caches != nil && i < len(caches) {
 			c = caches[i]
 		}
-		h = layer.Forward(h, c, positions, B, L, m.Config)
+		h = layer.Forward(h, b, c, positions, B, L, m.Config)
 	}
 	out := m.Norm.Forward(h, m.RMSNormEps)
 	return out

@@ -1,12 +1,17 @@
 package cache
 
 import (
+	"math"
+
 	"github.com/ollama/ollama/logutil"
+	"github.com/ollama/ollama/x/mlxrunner/batch"
 	"github.com/ollama/ollama/x/mlxrunner/mlx"
+	"github.com/ollama/ollama/x/models/nn"
 )
 
+// Cache is common state management shared by every cache kind. Cache
+// writers live on the kind-specific sub-interfaces below.
 type Cache interface {
-	Update(keys, values *mlx.Array) (newKeys, newValues *mlx.Array)
 	// State returns the cache-owned state roots that should be kept/evaluated.
 	State() []*mlx.Array
 	Free()
@@ -31,6 +36,17 @@ type Cache interface {
 	Split(snapshot Snapshot, at int) (parent, child Snapshot)
 }
 
+// Attention is the contract for caches that back attention layers
+// (KVCache, RotatingKVCache).
+type Attention interface {
+	Cache
+	// Update appends (k, v) and returns an opaque nn.KVHistory for
+	// this layer's SDPA. The history's applier, if any, uses b to
+	// build storage-coord masks composed onto the caller's logical
+	// mask.
+	Update(b *batch.Batch, keys, values *mlx.Array) *nn.KVHistory
+}
+
 // Snapshot is paged-out cache state that can be restored later.
 type Snapshot interface {
 	// Size returns the byte size of the paged-out data (in VRAM).
@@ -49,7 +65,8 @@ func NewKVCache() *KVCache {
 	return &KVCache{step: 256}
 }
 
-func (c *KVCache) Update(keys, values *mlx.Array) (*mlx.Array, *mlx.Array) {
+// appendKV is the raw write path shared by Update and Restore.
+func (c *KVCache) appendKV(keys, values *mlx.Array) (*mlx.Array, *mlx.Array) {
 	B, H, L, Dk, Dv := keys.Dim(0), keys.Dim(1), keys.Dim(2), keys.Dim(3), values.Dim(3)
 
 	prev := c.offset
@@ -141,11 +158,11 @@ func (c *KVCache) Restore(snapshot Snapshot, target int) bool {
 		return false
 	}
 
-	// Rewind to snapshot start, then feed snapshot data through Update.
+	// Replay the snapshot from its start.
 	c.offset = snap.fromOffset
-	c.Update(snap.keys, snap.values)
+	c.appendKV(snap.keys, snap.values)
 
-	// Clamp to target if needed (target may be less than full snapshot).
+	// target may land inside the snapshot.
 	if target < c.offset {
 		c.offset = target
 	}
@@ -228,6 +245,18 @@ func (c *KVCache) Free() {
 
 func (c *KVCache) Offset() int { return c.offset }
 
+// Update appends (k, v) and returns a KVHistory with a nil applier:
+// storage has no permutation or window and its width equals the
+// real key extent, so SDPA's Q-padding is the only composition
+// needed. Causal behavior is the caller's — pass nn.CausalMask()
+// when wanted.
+//
+// Assumes B = 1; heterogeneous batches are not supported.
+func (c *KVCache) Update(_ *batch.Batch, keys, values *mlx.Array) *nn.KVHistory {
+	newK, newV := c.appendKV(keys, values)
+	return nn.NewKVHistory(newK, newV, nil)
+}
+
 // RotatingKVCache implements sliding window attention with bounded memory
 type RotatingKVCache struct {
 	maxSize int
@@ -240,7 +269,9 @@ func NewRotatingKVCache(maxSize int) *RotatingKVCache {
 	return &RotatingKVCache{maxSize: maxSize, KVCache: NewKVCache()}
 }
 
-func (c *RotatingKVCache) Update(keys, values *mlx.Array) (*mlx.Array, *mlx.Array) {
+// appendKV is the raw write path shared by Update and Restore —
+// routes to concat for prefill (L > 1) and update for decode.
+func (c *RotatingKVCache) appendKV(keys, values *mlx.Array) (*mlx.Array, *mlx.Array) {
 	if keys.Dim(2) > 1 {
 		return c.concat(keys, values)
 	}
@@ -406,8 +437,7 @@ func (c *RotatingKVCache) Restore(snapshot Snapshot, target int) bool {
 		return false
 	}
 
-	// Restore from snapshot: rebuild buffer state.
-	// Free existing state first.
+	// Rebuild buffer state from the snapshot.
 	if c.keys != nil {
 		mlx.Unpin(c.keys, c.values)
 	}
@@ -417,7 +447,6 @@ func (c *RotatingKVCache) Restore(snapshot Snapshot, target int) bool {
 	c.offset = snap.toOffset
 	c.idx = snap.idx
 
-	// Clamp to target if needed.
 	if target < c.offset {
 		c.offset = target
 		c.idx = target
@@ -426,8 +455,8 @@ func (c *RotatingKVCache) Restore(snapshot Snapshot, target int) bool {
 }
 
 func (c *RotatingKVCache) Merge(parent, child Snapshot) Snapshot {
-	// For rotating caches, the child snapshot supersedes the parent
-	// since it contains the full window state.
+	// Each snapshot already holds the full window, so the child
+	// supersedes the parent.
 	if parent != nil {
 		parent.Close()
 	}
@@ -435,12 +464,145 @@ func (c *RotatingKVCache) Merge(parent, child Snapshot) Snapshot {
 }
 
 func (c *RotatingKVCache) Split(snapshot Snapshot, at int) (Snapshot, Snapshot) {
-	// Rotating cache snapshots contain the full window state.
-	// Cannot cleanly split a ring buffer at an arbitrary point.
+	// Ring-buffer snapshots hold the full window, not positional
+	// segments, so they can't be split at an arbitrary offset.
 	return nil, snapshot
 }
 
 func (c *RotatingKVCache) Free() {
 	c.KVCache.Free()
 	c.idx = 0
+}
+
+// Update advances the cache and returns a KVHistory whose applier
+// composes the sliding-window storage restriction onto the caller's
+// logical mask. At single-token decode storage itself enforces the
+// window, so no window tensor is added.
+//
+// Assumes B = 1; heterogeneous batches are not supported.
+func (c *RotatingKVCache) Update(b *batch.Batch, keys, values *mlx.Array) *nn.KVHistory {
+	newK, newV := c.appendKV(keys, values)
+	return nn.NewKVHistory(newK, newV, rotatingApplier{
+		b:       b,
+		kLen:    newK.Dim(2),
+		L:       keys.Dim(2),
+		window:  c.maxSize,
+		ringIdx: c.idx,
+		dtype:   keys.DType(),
+	})
+}
+
+// rotatingApplier composes the sliding-window storage restriction
+// onto the caller's logical mask. Its struct value doubles as SDPA's
+// tensor-cache key — sibling rotating caches with identical
+// (kLen, L, window, ringIdx, dtype) for the same batch produce equal
+// applier values and thus share the resolved-mask cache entry.
+//
+// ringIdx is the cache's write cursor at Update time. At L=1 decode
+// the ring buffer is not position-ordered — logical col j lives at
+// storage slot (ringIdx+j) mod kLen — so tensor masks built in
+// logical space must be gathered into this layout before the kernel
+// sees them. At L>1 prefill the concat path has already linearised
+// storage, so the gather is identity and ringIdx is unused.
+type rotatingApplier struct {
+	b       *batch.Batch
+	kLen    int
+	L       int
+	window  int
+	ringIdx int
+	dtype   mlx.DType
+}
+
+func (r rotatingApplier) ApplyMask(logical nn.AttentionMask) nn.AttentionMask {
+	if r.L == 1 {
+		// Single-query decode: storage already enforces the window
+		// (Update keeps the last maxSize tokens, all within
+		// [absQ-window+1, absQ]), and every stored key's absolute
+		// position <= absQ. For a zero or plain-causal logical mask
+		// both constraints reduce to "no mask", so return the zero
+		// mask and let SDPA dispatch to mode="".
+		if logical.IsZero() || logical.IsCausal() {
+			return nn.AttentionMask{}
+		}
+		// Tensor-backed mask (user ArrayMask, causal+Relax, causal
+		// with accumulated array): materialize in logical-position
+		// order then gather K cols into ring-slot order so they
+		// align with the cache output the kernel will index.
+		arr := logical.AsArray(r.b, r.kLen, r.dtype)
+		arr = gatherRingCols(arr, r.ringIdx, r.kLen)
+		return nn.ArrayMask(arr)
+	}
+	window := buildWindowTensor(r.b, r.kLen, r.window, r.dtype)
+	if window == nil {
+		return logical
+	}
+	return logical.Add(nn.ArrayMask(window))
+}
+
+// gatherRingCols reorders a [B, 1, L, K] mask's K axis from
+// logical-position order (col 0 = oldest stored position) into the
+// cache's ring-slot order (col 0 = buffer slot 0). Logical col j
+// lives at slot (ringIdx+j) mod K, so storage slot s reads from
+// logical col (s-ringIdx+K) mod K. Returns arr unchanged when the
+// permutation is a no-op: ringIdx % K == 0 (layouts coincide), or
+// the K axis broadcasts (dim 3 == 1, i.e. Q-padding-shaped masks
+// where every key shares the same value).
+func gatherRingCols(arr *mlx.Array, ringIdx, K int) *mlx.Array {
+	ringIdx %= K
+	if ringIdx == 0 || arr.Dim(3) == 1 {
+		return arr
+	}
+	shift := K - ringIdx
+	tail := arr.Slice(mlx.Slice(), mlx.Slice(), mlx.Slice(), mlx.Slice(shift, K))
+	head := arr.Slice(mlx.Slice(), mlx.Slice(), mlx.Slice(), mlx.Slice(0, shift))
+	return tail.Concatenate(3, head)
+}
+
+// buildWindowTensor returns a [B, 1, L, K] additive tensor blocking
+// positions p < max(b.SeqOffsets[bi] + q - window + 1, 0) per row —
+// the sliding-window storage restriction. Column k corresponds to
+// absolute position pStart+k where pStart = max(0, off+L-K) matches
+// the applier's cache layout (col K-L..K-1 hold the new queries; col
+// 0..K-L-1 hold the oldest retained tokens). Returns nil when the
+// window is wide enough that no position needs blocking. Does not
+// encode causal, query padding, or key padding; those layers compose
+// in via AsArray / SDPA materialize.
+func buildWindowTensor(b *batch.Batch, K, window int, dtype mlx.DType) *mlx.Array {
+	if window <= 0 {
+		return nil
+	}
+	B := len(b.SeqOffsets)
+	L := b.InputIDs.Dim(1)
+	negInf := float32(math.Inf(-1))
+	vals := make([]float32, B*L*K)
+	any := false
+	for bi := range B {
+		off := int(b.SeqOffsets[bi])
+		pStart := max(0, off+L-K)
+		base := bi * L * K
+		for q := range L {
+			absQ := off + q
+			lo := absQ - window + 1
+			blockCount := lo - pStart
+			if blockCount <= 0 {
+				continue
+			}
+			if blockCount > K {
+				blockCount = K
+			}
+			row := base + q*K
+			for k := range blockCount {
+				vals[row+k] = negInf
+				any = true
+			}
+		}
+	}
+	if !any {
+		return nil
+	}
+	out := mlx.FromValues(vals, B, 1, L, K)
+	if dtype != mlx.DTypeFloat32 {
+		out = out.AsType(dtype)
+	}
+	return out
 }
